@@ -444,6 +444,39 @@ export class MyMCP extends McpAgent {
       },
     );
 
+    // Satellite map tiles for drawing a GPS track in a page that cannot load remote images.
+    // Switzerland: swisstopo SWISSIMAGE. Elsewhere (France): IGN orthophotos. Both free and public.
+    this.server.tool(
+      "getMapTiles",
+      {
+        south: z.number(), west: z.number(), north: z.number(), east: z.number(),
+        maxTiles: z.number().optional().describe("Max tiles, default 9, max 16"),
+      },
+      async ({ south, west, north, east, maxTiles = 9 }) => {
+        maxTiles = Math.max(1, Math.min(16, maxTiles));
+        const tx = (lon: number, zz: number) => Math.floor((lon + 180) / 360 * 2 ** zz);
+        const ty = (lat: number, zz: number) => { const r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** zz); };
+        let zm = 17;
+        for (; zm > 8; zm--) { const n = (tx(east, zm) - tx(west, zm) + 1) * (ty(south, zm) - ty(north, zm) + 1); if (n <= maxTiles) break; }
+        const clat = (south + north) / 2, clon = (west + east) / 2;
+        const swiss = clat > 45.8 && clat < 47.85 && clon > 5.95 && clon < 10.5;
+        const url = (x: number, y: number) => swiss
+          ? `https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/${zm}/${x}/${y}.jpeg`
+          : `https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&TILEMATRIX=${zm}&TILEROW=${y}&TILECOL=${x}&FORMAT=image/jpeg`;
+        const jobs: Promise<any>[] = [];
+        for (let x = tx(west, zm); x <= tx(east, zm); x++) for (let y = ty(north, zm); y <= ty(south, zm); y++) {
+          jobs.push(fetch(url(x, y), { headers: { "User-Agent": UA } }).then(async (r) => {
+            if (!r.ok) return { x, y, error: r.status };
+            const b = new Uint8Array(await r.arrayBuffer());
+            let bin = ""; for (let i = 0; i < b.length; i += 8192) bin += String.fromCharCode(...b.subarray(i, i + 8192));
+            return { x, y, mime: r.headers.get("content-type") || "image/jpeg", data: btoa(bin) };
+          }).catch((e) => ({ x, y, error: String(e) })));
+        }
+        const tiles = await Promise.all(jobs);
+        return { content: [{ type: "text", text: JSON.stringify({ z: zm, tileSize: 256, source: swiss ? "swisstopo SWISSIMAGE" : "IGN orthophotos", tiles }) }] };
+      },
+    );
+
     this.server.tool(
       "searchStudies",
       {
